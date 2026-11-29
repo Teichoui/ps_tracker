@@ -1,5 +1,5 @@
 -- init.lua  (ps_tracker)
--- DanNet-aware Power Source tracker for all toons.
+-- Power Source tracker and auto-swap for all toons.
 --
 -- Features:
 --   * Scans equipped PS and bags every 5s; broadcasts state to all toons via actors
@@ -16,12 +16,12 @@
 -- Run on every toon:  /lua run ps_tracker
 -- Commands:
 --   /ps stop      - stop the script
--- UI buttons: Stop All stops ps_tracker on the other toons through the actor layer (no extra
--- plugin); Start All / Restart All start it again and need MQ2DanNet (/dex ... /lua run)
 --   /ps ui        - toggle the ImGui window
---   /ps swap      - manually trigger a PS swap now
+--   /ps swap      - equip a fresh PS from your own bags now
 --   /ps scan      - force immediate re-scan and broadcast
 --   /ps convert   - convert the first sealed PS in bags (ItemDisplayWindow); not equipped right away
+-- UI buttons: Stop All stops ps_tracker on the other toons through the actor layer (no extra
+-- plugin); Start All / Restart All start it again and need MQ2DanNet (/dex ... /lua run)
 
 local mq     = require('mq')
 local imgui  = require('ImGui')
@@ -128,7 +128,7 @@ local SCAN_MS        = 5000
 local BCAST_MS       = 5000
 
 -- Trade automation state machine
--- phases: idle / nav / open / confirm / wait
+-- phases: idle / nav / ack / open / confirm / wait / verify / cancel
 local tradeSM = {
     active       = false,
     destName     = nil,   -- toon to trade TO
@@ -192,8 +192,8 @@ local SWAP_RETRY_MS    = 30000   -- gap between failed automatic swap attempts
 local SWAP_MAX_FAILS   = 3       -- automatic swap/convert attempts that may fail before pausing
 local STACK_WND_MS     = 2500    -- stack pick: wait for QuantityWnd after the ctrl-click / for the slider text
 local STACK_PICK_MS    = 2500    -- stack pick: wait for the item on the cursor after Accept
--- Kill switch for trading ONE item out of a stack (Ctrl-click single pickup confirmed in game;
--- only the QuantityWnd fallback is untested, see stackPickStep).
+-- Kill switch for trading ONE item out of a stack (single pickup by ctrl-click; the QuantityWnd
+-- fallback is untested, see stackPickStep).
 -- false: stacks larger than 1 are never offered or traded, as before.
 local STACK_TRADE_ENABLED = true
 
@@ -426,7 +426,7 @@ local function safeAutoInventory(context, expected)
     return true
 end
 
--- Peer names end up inside /mqtarget and /nav command strings: accept letters only.
+-- Peer names end up inside spawn searches and /nav command strings: accept letters only.
 local function validName(n)
     return type(n) == 'string' and #n <= 40 and n:match('^%a[%a]*$') ~= nil
 end
@@ -1518,8 +1518,8 @@ end
 
 -- Restart All design (positive stop confirmation).
 -- A peer that is merely ABSENT from the peer table is not proof that it stopped: it may not
--- have broadcast yet, may be on another server, or may run an OLD ps_tracker that obeys
--- "/ps stop" but never sends 'bye'. Remote script state is not readable here (mq.TLO.Lua is
+-- have broadcast yet, may be on another server, or may run an OLD ps_tracker that never
+-- sends 'bye'. Remote script state is not readable here (mq.TLO.Lua is
 -- local only; a DanNet observer would need the peer's cooperation and is asynchronous), so the
 -- evidence is the peer's own actor traffic, which every version produces while it runs:
 --   * only peers seen RUNNING when the button was clicked are restarted (others are skipped);
@@ -1528,7 +1528,7 @@ end
 --     whose short name is shared by two DanNet targets, is skipped with a message;
 --   * stopped = a 'bye' arrived after the stop was sent and no status followed it (new versions,
 --     immediate; the preferred rule). Only a LEGACY peer (never sent any 'bye', and heard within
---     RESTART_SILENT_MS at click time: an old version that obeys /ps stop but never says goodbye)
+--     RESTART_SILENT_MS at click time: an old version that never says goodbye)
 --     may instead be confirmed by silence, and then only when the silence window starts after the
 --     stop was sent (a status after it restarts the window) and lasts RESTART_SILENT_MS = 3
 --     broadcast intervals. A peer that has ever sent a 'bye' must send a new one, otherwise it is
@@ -2585,10 +2585,6 @@ local function stopOwnMove()
     end
 end
 
--- Abort the trade run and leave nothing behind: put our item back (only if the cursor
--- holds exactly the item we picked up), cancel a TradeWnd this run opened (and only while it
--- is still with the destination), stop our own movement, and tell the recipient the
--- announced trade is off.
 -- The item on the cursor is "ours" only when THIS run issued the pickup and the cursor holds
 -- exactly the item name (the cursor was verified empty before the pickup was issued).
 local function ownItemOnCursor()
@@ -2616,7 +2612,10 @@ local function closeQuantityWnd()
     if qw and qw.Open() == true then qw.DoClose() end
 end
 
--- Abort the run. This does not finish at once: it enters the bounded 'cancel' phase, in which
+-- Abort the run and leave nothing behind: put our item back (only if the cursor holds exactly
+-- the item we picked up), cancel a TradeWnd this run opened (and only while it is still with the
+-- destination), stop our own movement, and tell the recipient the announced trade is off.
+-- This does not finish at once: it enters the bounded 'cancel' phase, in which
 -- tradeStep keeps watching (up to TRADE_CANCEL_MS) for the item coming back from the closed
 -- window onto the cursor and puts it away (see the 'cancel' branch). The run stays active (so
 -- nothing else starts) until that phase ends.
@@ -2672,8 +2671,8 @@ end
 -- Pick exactly ONE item out of a stack onto the cursor. Runs one bounded, non-blocking step per
 -- tradeStep tick (no mq.delay). `held` is the current cursor item name (or nil).
 --   1. '/ctrlkey /itemnotify in packN M leftmouseup' (issued by the caller) is the split click on
---      this client (confirmed in game: one item lands on the cursor; Shift-click picked up the
---      whole stack). It either puts one item on the cursor directly (accepted below only when
+--      this client (earlier tests with the older /ctrl form: one item lands on the cursor;
+--      Shift-click picked up the whole stack; /ctrlkey itself is not yet tested in game). It either puts one item on the cursor directly (accepted below only when
 --      Stack() == 1) or opens QuantityWnd, which steps 2 and 3 then drive. Only those
 --      QuantityWnd steps are still UNTESTED in game (they are used only if a quantity window opens).
 --   2. '/notify QuantityWnd QTYW_Slider newvalue 1': documented (notify.md, redchanges.txt) and used
@@ -2795,15 +2794,26 @@ local function tradeStep()
             abortTrade("destination is no longer reporting")
             return
         end
-        if (mq.TLO.Target.Name() or '') ~= tradeSM.destName or (mq.TLO.Target.Type() or '') ~= 'PC' then
-            printf("\ay[PS]\ax [trade:nav] targeting %s", tradeSM.destName)
-            -- Exact-name spawn search ("pc =Name"), so a similarly named mob/corpse is never picked
-            mq.cmdf("/mqtarget pc =%s", tradeSM.destName)
+        -- Walk to the peer first; target it only once it is within 12.
+        -- "pc =Name" is an exact-name search, so a similarly named mob or corpse never matches.
+        local spawn = mq.TLO.Spawn('pc =' .. tradeSM.destName)
+        local sid   = tonumber(spawn.ID()) or 0
+        if sid <= 0 then
+            -- Not in this zone (yet): retry; counts toward the try limit.
+            tradeSM.navTries = tradeSM.navTries + 1
+            tradeSM.nextTick = now + 1000
+            return
+        end
+        local dist = spawn.Distance3D() or 999
+        local targeted = (mq.TLO.Target.Name() or '') == tradeSM.destName
+                         and (mq.TLO.Target.Type() or '') == 'PC'
+        if dist <= 12 and not targeted then
+            printf("\ay[PS]\ax [trade:nav] targeting %s (dist=%.1f)", tradeSM.destName, dist)
+            mq.cmdf("/mqtarget id %d", sid)
             tradeSM.navTries = tradeSM.navTries + 1
             tradeSM.nextTick = now + 600
             return
         end
-        local dist = mq.TLO.Target.Distance3D() or 999
         if dist > 12 then
             local nav = mq.TLO.Plugin('MQ2Nav')
             local mu  = mq.TLO.Plugin('MQ2MoveUtils')
@@ -2822,14 +2832,11 @@ local function tradeStep()
                 local moving = mq.TLO.MoveTo.Moving() == true
                 if not tradeSM.movetoStarted
                    or (now - tradeSM.movetoAt >= MOVETO_GAP_MS and not moving) then
-                    local tid = mq.TLO.Target.ID()
-                    if tid and tid > 0 then
-                        printf("\ay[PS]\ax [trade:nav] MQ2Nav absent, /moveto id %d (dist=%.1f)", tid, dist)
-                        mq.cmdf("/moveto id %d", tid)
-                        tradeSM.movetoStarted = true
-                        tradeSM.movetoAt      = now
-                        tradeSM.navTries      = tradeSM.navTries + 1
-                    end
+                    printf("\ay[PS]\ax [trade:nav] MQ2Nav absent, /moveto id %d (dist=%.1f)", sid, dist)
+                    mq.cmdf("/moveto id %d", sid)
+                    tradeSM.movetoStarted = true
+                    tradeSM.movetoAt      = now
+                    tradeSM.navTries      = tradeSM.navTries + 1
                 end
             else
                 abortTrade("neither MQ2Nav nor MQ2MoveUtils is loaded")
@@ -2996,7 +3003,7 @@ local function tradeStep()
                 tradeSM.stackUntil  = now + STACK_WND_MS
                 printf('\ay[PS]\ax stack pick: taking 1 of %d "%s" (pack%d slot %d)',
                     stackN, tradeSM.itemName, bag, slot)
-                -- Ctrl-click is the split/single pickup on this client (confirmed by the user; a
+                -- Ctrl-click is the split/single pickup on this client (seen earlier with /ctrl; a
                 -- Shift-click picked up the WHOLE stack and was caught by the Stack()==1 check).
                 -- Either one item lands on the cursor, or QuantityWnd opens (handled by stackPickStep).
                 if slot == 0 then
