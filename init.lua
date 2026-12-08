@@ -386,13 +386,28 @@ end
 
 local function myLevel() return mq.TLO.Me.Level() end
 
--- Text for the "nothing usable" messages: names an own source for this role that was skipped
--- only because this toon is too low level; '' when there is none.
+-- Text for the "nothing usable" messages: names a source for this role that was skipped only
+-- because this toon is too low level (own bags first, then one a peer could otherwise trade);
+-- '' when there is none. Message text only: it never makes that source tradeable.
 local function levelNote()
     local level = myLevel()
+    local function blocked(item)
+        return not item.spent and roleMatches(item.role, myRole) and not levelOk(item, level)
+    end
     for _, item in ipairs(bagsCache) do
-        if not item.spent and roleMatches(item.role, myRole) and not levelOk(item, level) then
+        if blocked(item) then
             return (' %s requires level %d.'):format(item.name, item.reqLevel)
+        end
+    end
+    local now = mq.gettime()
+    for _, peer in pairs(peers) do
+        if peer.name ~= myName and (now - (peer.ts or 0)) <= CFG.PEER_TIMEOUT_MS then
+            for _, item in ipairs(peer.bags or {}) do
+                if blocked(item) and not item.noTrade
+                   and (CFG.STACK_TRADE_ENABLED or (item.stack or 1) <= 1) then
+                    return (' %s (on %s) requires level %d.'):format(item.name, peer.name, item.reqLevel)
+                end
+            end
         end
     end
     return ''
