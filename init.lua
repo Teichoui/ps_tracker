@@ -78,7 +78,10 @@ setmetatable(PS_DB, {
         local set, word = rest:match('^(.-) (%a+) Source$')
         local tier, role = set and PS_SETS[set], word and PS_ROLE_WORDS[word]
         if not (tier and role) then return nil end
-        local entry = { tier = tier, role = role, sealed = sealed or nil }
+        -- reqLevel is only a fallback for peer records that carry none (see cleanPS). Only
+        -- Riven Arcana is confirmed in game; add other sets once their level is confirmed.
+        local entry = { tier = tier, role = role, sealed = sealed or nil,
+                        reqLevel = set == 'Riven Arcana' and 129 or nil }
         rawset(t, name, entry)
         return entry
     end,
@@ -367,6 +370,26 @@ local function roleMatches(itemRole, classRole)
     return itemRole == 'all' or itemRole == classRole
 end
 
+-- Is a toon of this level high enough to wear the item? An unknown level (a peer running an
+-- older version) does not block anything.
+local function levelOk(item, level)
+    return level == nil or (item.reqLevel or 0) <= level
+end
+
+local function myLevel() return mq.TLO.Me.Level() end
+
+-- Text for the "nothing usable" messages: names an own source for this role that was skipped
+-- only because this toon is too low level; '' when there is none.
+local function levelNote()
+    local level = myLevel()
+    for _, item in ipairs(bagsCache) do
+        if not item.spent and roleMatches(item.role, myRole) and not levelOk(item, level) then
+            return (' %s requires level %d.'):format(item.name, item.reqLevel)
+        end
+    end
+    return ''
+end
+
 -- Modern PS items (Riven Arcana, Emberquartz, etc.) use a Power mechanic:
 -- item.Power() returns a raw 0..MaxPower value (NOT a percentage).
 -- powerStr() converts to a percentage by dividing Power/MaxPower*100.
@@ -558,6 +581,8 @@ local function cleanPS(t)
         sealed   = psSealed(t.name),
         noTrade  = t.noTrade == true,
         stack    = num(t.stack) or 1,
+        -- Older peers send no reqLevel: use the PS_DB fallback. A sent 0 means no requirement.
+        reqLevel = num(t.reqLevel) or (PS_DB[t.name] and PS_DB[t.name].reqLevel) or 0,
     }
 end
 
@@ -577,6 +602,7 @@ local function cleanPeerStatus(d, server)
         server   = server,
         class    = (type(d.class) == 'string' and #d.class <= 8) and d.class or '?',
         role     = (type(d.role) == 'string' and ROLE_FALLBACK[d.role]) and d.role or 'melee',
+        level    = type(d.level) == 'number' and d.level or nil,
         equipped = cleanPS(d.equipped),
         bags     = bags,
         ts       = mq.gettime(),
@@ -779,6 +805,7 @@ local function bagEntry(it, name, bag, slot)
         sealed   = sealed,
         noTrade  = it.NoDrop() == true,   -- Item.NoDrop = "No Trade?" (definitions _item.lua)
         stack    = it.Stack() or 1,
+        reqLevel = it.RequiredLevel() or 0,
     }
 end
 
@@ -829,6 +856,7 @@ local function sanitizeBags(items)
             sealed   = v.sealed,
             noTrade  = v.noTrade,
             stack    = v.stack,
+            reqLevel = v.reqLevel,
         })
     end
     return out
@@ -919,7 +947,7 @@ local function trySwapPSInner(force, strict)
         -- Strict mode: only accept an exact role match or 'all'.
         -- Used by the Swap button so we don't settle for a wrong-role PS.
         for _, item in ipairs(bagsCache) do
-            if not item.spent and not item.sealed
+            if not item.spent and not item.sealed and levelOk(item, myLevel())
                and (item.role == myRole or item.role == 'all') then
                 best = item
                 break
@@ -934,7 +962,8 @@ local function trySwapPSInner(force, strict)
         if not convertRecentlyFailed() then
             local sealedBest, unsealedBest
             for _, item in ipairs(bagsCache) do   -- sorted best-first
-                if not item.spent and (item.role == myRole or item.role == 'all') then
+                if not item.spent and levelOk(item, myLevel())
+                   and (item.role == myRole or item.role == 'all') then
                     if item.sealed then sealedBest = sealedBest or item
                     else unsealedBest = unsealedBest or item end
                 end
@@ -947,7 +976,8 @@ local function trySwapPSInner(force, strict)
         local priorities = ROLE_FALLBACK[myRole] or {myRole, 'all'}
         for _, tryRole in ipairs(priorities) do
             for _, item in ipairs(bagsCache) do
-                if not item.spent and not item.sealed and item.role == tryRole then
+                if not item.spent and not item.sealed and item.role == tryRole
+                   and levelOk(item, myLevel()) then
                     best = item
                     break
                 end
@@ -965,7 +995,7 @@ local function trySwapPSInner(force, strict)
         local nowMs = mq.gettime()
         if force or lastNoPSWarnAt == 0 or nowMs - lastNoPSWarnAt >= NOPS_WARN_GAP_MS then
             lastNoPSWarnAt = nowMs
-            printf("\ay[PS]\ax \arAuto-equip: no fresh non-sealed PS found in bags.\ax")
+            printf("\ay[PS]\ax \arAuto-equip: no usable non-sealed PS found in bags.%s\ax", levelNote())
         end
         return false
     end
@@ -1229,6 +1259,12 @@ mailbox = actors.register('ps_tracker', function(message)
             printf("\ay[PS]\ax Trade request ignored: that PS does not fit the destination's role.")
             return
         end
+        for _, it in ipairs(bagsCache) do
+            if it.name == d.item and not levelOk(it, peers[d.dest].level) then
+                printf("\ay[PS]\ax Trade request ignored: the destination is too low level for that PS.")
+                return
+            end
+        end
         if not findInBags(d.item, true) then
             printf('\ay[PS]\ax Trade request ignored: no tradeable "%s" in my bags (NO TRADE or spent).', d.item)
             return
@@ -1345,6 +1381,7 @@ local function buildStatus()
         server   = myServer,
         name     = myName,
         class    = myClass,
+        level    = myLevel(),
         role     = myRole,
         equipped = equippedCache,
         bags     = sanitizeBags(bagsCache),
@@ -1369,6 +1406,9 @@ end
 local function findTradeSource(forRole, recipient)
     local best = nil
     local now  = mq.gettime()
+    local recipientLevel
+    if recipient == myName then recipientLevel = myLevel()
+    elseif peers[recipient] then recipientLevel = peers[recipient].level end
 
     local function isBetter(candidate, cur)
         if not cur then return true end
@@ -1380,6 +1420,7 @@ local function findTradeSource(forRole, recipient)
         return not item.spent and not item.noTrade
                and (STACK_TRADE_ENABLED or (item.stack or 1) <= 1)
                and roleMatches(item.role, forRole)
+               and levelOk(item, recipientLevel)
     end
 
     -- Check local bags (bagsCache always reflects the most recent scan)
@@ -1860,7 +1901,8 @@ local function autoAcceptStep()
         -- Sealed items are included; a convert phase handles them before equip.
         local best = nil
         for _, item in ipairs(bagsCache) do
-            if not item.spent and roleMatches(item.role, myRole) and item.tier > curTier then
+            if not item.spent and roleMatches(item.role, myRole) and item.tier > curTier
+               and levelOk(item, myLevel()) then
                 best = item
                 break   -- bagsCache is already sorted best-first (tier, then unsealed before sealed)
             end
@@ -2393,8 +2435,9 @@ local function renderUI()
                     local bagSrc = (entry.name == myName)
                                    and bagsCache
                                    or (peers[entry.name] and peers[entry.name].bags or {})
+                    local wearerLevel = peers[entry.name] and peers[entry.name].level
                     for _, item in ipairs(bagSrc) do
-                        if not item.spent and not item.sealed
+                        if not item.spent and not item.sealed and levelOk(item, wearerLevel)
                            and (item.role == (entry.role or 'melee') or item.role == 'all') then
                             localPS = item
                             break
@@ -2527,6 +2570,7 @@ mq.bind('/ps', function(arg)
             peers[myName] = {
                 name     = myName,
                 class    = myClass,
+                level    = myLevel(),
                 role     = myRole,
                 equipped = equippedCache,
                 bags     = sanitizeBags(bagsCache),
@@ -3233,6 +3277,7 @@ local function refreshSelf(now)
     peers[myName] = {
         name     = myName,
         class    = myClass,
+        level    = myLevel(),
         role     = myRole,
         equipped = equippedCache,
         bags     = sanitizeBags(bagsCache),
@@ -3243,7 +3288,8 @@ end
 -- First fresh sealed PS in the own bags that fits the role (bagsCache is sorted best-first).
 local function firstOwnSealed()
     for _, item in ipairs(bagsCache) do
-        if not item.spent and item.sealed and roleMatches(item.role, myRole) then return item end
+        if not item.spent and item.sealed and roleMatches(item.role, myRole)
+           and levelOk(item, myLevel()) then return item end
     end
     return nil
 end
@@ -3285,7 +3331,7 @@ local function runForcedSwap(now)
                 if src then
                     hintPeerSource(src, true)
                 else
-                    printf("\ay[PS]\ax \arSwap: no %s PS found in any toon's bags.\ax", myRole)
+                    printf("\ay[PS]\ax \arSwap: no usable %s PS found in any toon's bags.%s\ax", myRole, levelNote())
                 end
             end
         end
@@ -3316,7 +3362,13 @@ local function runManualSwap(now)
         printf("\ay[PS]\ax A suitable PS is already equipped - no swap needed.")
     elseif not why then
         local src = findTradeSource(myRole, myName)
-        if src then hintPeerSource(src, true) end
+        if src then
+            hintPeerSource(src, true)
+        else
+            -- The auto-equip warning is throttled, so answer the command here as well.
+            local note = levelNote()
+            if note ~= '' then printf("\ay[PS]\ax Swap: nothing usable in own bags.%s", note) end
+        end
     end
 end
 
