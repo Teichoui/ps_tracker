@@ -50,4 +50,4 @@ jobs:
           description: 'README.md'
           version: ${{ github.ref_name }}
           file: 'release.zip'
-          domain: 'https://raw.githubusercontent.com/Teichoui/ps_tracker/main/'
+          domain: 'https://raw.githubusercontent.com/Teichoui/ps_tracker/master/'
