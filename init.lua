@@ -122,13 +122,8 @@ end
 local myRole        = CLASS_ROLE[myClass] or 'melee'
 local equippedCache = nil
 local bagsCache     = {}
-local lastScan      = 0
-local lastBroadcast = 0
 ---@type Dropbox
 local mailbox       = nil   -- set once the helpers below exist (actors.register)
-
-local SCAN_MS        = 5000
-local BCAST_MS       = 5000
 
 -- Trade automation state machine
 -- phases: idle / nav / ack / open / confirm / wait / verify / cancel
@@ -174,31 +169,40 @@ local tradeSM = {
 }
 
 -- All timestamps (peer staleness and state-machine timers) use mq.gettime() (ms).
-local PEER_TIMEOUT_MS  = 30000
-local NAV_TIMEOUT_MS   = 45000
-local NAV_MAX_TRIES    = 30
-local PEER_PRUNE_MS    = 300000  -- peers silent this long are dropped from the table
-local PLACE_WAIT_MS    = 3000    -- after the click that places the item, do not re-pick for this long
-local MOVETO_GAP_MS    = 8000    -- minimum gap before /moveto is issued again
-local TRADE_STUCK_MS   = 30000   -- an accepted trade window that never closes is cancelled after this
-local POST_TRADE_RETRIES = 5     -- bounded reschedules of the post-trade equip
-local RESTART_WAIT_MS  = 25000   -- how long Restart All waits for a peer to be confirmed stopped
-local RESTART_SILENT_MS = 3 * BCAST_MS  -- legacy peers only: this long without any status after /ps stop (3 broadcast intervals)
-local TRADE_ACK_MS     = 3000    -- how long the giver waits for the recipient's expect_ack before opening a window
-local TRADE_CANCEL_MS  = 2000    -- bounded return-and-stow phase after an aborted trade run
-local VERIFY_WAIT_MS   = 2500    -- window in which a closed trade must keep showing the item as gone
-local DO_SWAP_GAP_MS   = 5000    -- minimum gap between accepted remote swap requests
-local NOPS_WARN_GAP_MS = 120000
-local TRADE_WAIT_MS    = 20000   -- how long we wait for the recipient to accept
-local DO_TRADE_GAP_MS  = 10000   -- minimum gap between accepted do_trade requests
-local SWAP_RETRY_MS    = 30000   -- gap between failed automatic swap attempts
-local SWAP_MAX_FAILS   = 3       -- automatic swap/convert attempts that may fail before pausing
-local STACK_WND_MS     = 2500    -- stack pick: wait for QuantityWnd after the ctrl-click / for the slider text
-local STACK_PICK_MS    = 2500    -- stack pick: wait for the item on the cursor after Accept
--- Kill switch for trading ONE item out of a stack (single pickup by ctrl-click; the QuantityWnd
--- fallback is untested, see stackPickStep).
--- false: stacks larger than 1 are never offered or traded, as before.
-local STACK_TRADE_ENABLED = true
+-- Constant timings, limits and switches. Never reassigned. Kept in one table because LuaJIT caps
+-- a function at 60 upvalues and the main chunk at 200 locals.
+local CFG = {
+    SCAN_MS          = 5000,
+    BCAST_MS         = 5000,
+    PEER_TIMEOUT_MS  = 30000,
+    NAV_TIMEOUT_MS   = 45000,
+    NAV_MAX_TRIES    = 30,
+    PEER_PRUNE_MS    = 300000,  -- peers silent this long are dropped from the table
+    PLACE_WAIT_MS    = 3000,    -- after the click that places the item, do not re-pick for this long
+    MOVETO_GAP_MS    = 8000,    -- minimum gap before /moveto is issued again
+    TRADE_STUCK_MS   = 30000,   -- an accepted trade window that never closes is cancelled after this
+    POST_TRADE_RETRIES = 5,     -- bounded reschedules of the post-trade equip
+    RESTART_WAIT_MS  = 25000,   -- how long Restart All waits for a peer to be confirmed stopped
+    TRADE_ACK_MS     = 3000,    -- how long the giver waits for the recipient's expect_ack before opening a window
+    TRADE_CANCEL_MS  = 2000,    -- bounded return-and-stow phase after an aborted trade run
+    VERIFY_WAIT_MS   = 2500,    -- window in which a closed trade must keep showing the item as gone
+    DO_SWAP_GAP_MS   = 5000,    -- minimum gap between accepted remote swap requests
+    NOPS_WARN_GAP_MS = 120000,
+    TRADE_WAIT_MS    = 20000,   -- how long we wait for the recipient to accept
+    DO_TRADE_GAP_MS  = 10000,   -- minimum gap between accepted do_trade requests
+    SWAP_RETRY_MS    = 30000,   -- gap between failed automatic swap attempts
+    SWAP_MAX_FAILS   = 3,       -- automatic swap/convert attempts that may fail before pausing
+    STACK_WND_MS     = 2500,    -- stack pick: wait for QuantityWnd after the ctrl-click / for the slider text
+    STACK_PICK_MS    = 2500,    -- stack pick: wait for the item on the cursor after Accept
+    -- Kill switch for trading ONE item out of a stack (single pickup by ctrl-click; the QuantityWnd
+    -- fallback is untested, see stackPickStep).
+    -- false: stacks larger than 1 are never offered or traded, as before.
+    STACK_TRADE_ENABLED = true,
+    CONVERT_RETRY_MS     = 60000,
+    PENDING_TRADE_TTL_MS = 60000,
+    BLANK_NAME_MS        = 2000,    -- how long a blank TradeWnd partner name is re-polled
+}
+CFG.RESTART_SILENT_MS = 3 * CFG.BCAST_MS  -- legacy peers only: this long without any status after /ps stop (3 broadcast intervals)
 
 -- An incoming trade is only auto-accepted when a peer announced it. Announcements are kept per
 -- giver (key = giver name), each: { from=name, item=name, at=ms, id=run id, needFresh=bool }
@@ -213,18 +217,20 @@ local pendingIncoming = {}
 local lastHeard = {}
 local lastBye   = {}
 local tradeRunCounter = 0   -- makes each giver run id unique within this script run
-local lastDoSwapAt         = 0
-local lastDoTradeAt        = 0
-local lastNoPSWarnAt       = 0
-local lastPeerHintAt       = 0
-local lastConvertFailAt    = 0
-local autoEquipPausedUntil = 0     -- a manual /ps convert pauses the automatic equip briefly
+-- mq.gettime() timestamps shared between the main loop, handlers and state machines (0 = never).
+local timers = {
+    lastScan             = 0,
+    lastBroadcast        = 0,
+    lastDoSwapAt         = 0,
+    lastDoTradeAt        = 0,
+    lastNoPSWarnAt       = 0,
+    lastPeerHintAt       = 0,
+    lastConvertFailAt    = 0,
+    autoEquipPausedUntil = 0,     -- a manual /ps convert pauses the automatic equip briefly
+    lastAutoSwapAt       = 0,
+}
 local swapping             = false -- trySwapPS (which uses mq.delay) is running: nothing else may start
-local lastAutoSwapAt       = 0
 local autoSwapFails        = 0
-local CONVERT_RETRY_MS     = 60000
-
-local PENDING_TRADE_TTL_MS = 60000
 
 local function numBags() return mq.TLO.Me.NumBagSlots() or 10 end
 
@@ -255,7 +261,7 @@ end
 
 -- A sealed convert failed recently: do not reopen ItemDisplayWindow every scan.
 local function convertRecentlyFailed()
-    return lastConvertFailAt > 0 and (mq.gettime() - lastConvertFailAt) < CONVERT_RETRY_MS
+    return timers.lastConvertFailAt > 0 and (mq.gettime() - timers.lastConvertFailAt) < CFG.CONVERT_RETRY_MS
 end
 
 -- Is the generic confirmation dialog open right now? Callers record this BEFORE their own
@@ -299,16 +305,18 @@ local function clickAttuneConfirm(wasOpenBefore, ...)
 end
 
 -- Auto-accept / auto-equip state (incoming trade)
-local tradeRecvAt      = 0      -- mq.gettime() when we first detected ourselves as recipient
-local tradeAccepted    = false  -- true only after we found AND clicked the Trade button; cleared when TradeWnd closes
-local tradeAcceptedAt  = 0      -- mq.gettime() of that click
-local tradeWasOpen     = false  -- TradeWnd was open (not started by our giver run); used on the close edge
-local tradeWndPartner  = ''     -- partner name last read from that window ('' = not read yet)
-local tradeAcceptedPartner = '' -- partner of the incoming window WE accepted (shutdown cancels only that one)
-local tradeRejectLogged = false -- an ignored window: logged once AND latched (never authorized) until it closes
-local tradeWndOpenAt   = 0      -- mq.gettime() when the current TradeWnd open edge was first seen (0 = closed)
-local postTradeEquipAt = 0      -- mq.gettime() after which we scan bags and auto-equip
-local postTradeRetries = 0      -- bounded reschedules of the post-trade equip
+local inTrade = {
+    tradeRecvAt      = 0,      -- mq.gettime() when we first detected ourselves as recipient
+    tradeAccepted    = false,  -- true only after we found AND clicked the Trade button; cleared when TradeWnd closes
+    tradeAcceptedAt  = 0,      -- mq.gettime() of that click
+    tradeWasOpen     = false,  -- TradeWnd was open (not started by our giver run); used on the close edge
+    tradeWndPartner  = '',     -- partner name last read from that window ('' = not read yet)
+    tradeAcceptedPartner = '', -- partner of the incoming window WE accepted (shutdown cancels only that one)
+    tradeRejectLogged = false, -- an ignored window: logged once AND latched (never authorized) until it closes
+    tradeWndOpenAt   = 0,      -- mq.gettime() when the current TradeWnd open edge was first seen (0 = closed)
+    postTradeEquipAt = 0,      -- mq.gettime() after which we scan bags and auto-equip
+    postTradeRetries = 0,      -- bounded reschedules of the post-trade equip
+}
 
 -- Non-blocking equip state machine (phases driven by main loop)
 -- phase 0=idle, 1=convert, 2=equip_pending, 3=equip_sent, 4=inventory_sent
@@ -330,10 +338,10 @@ local equipSM = {
 -- automatic failure cap so the script pauses instead of retrying forever.
 -- A manual /ps convert (convertOnly) does not count.
 local function noteConvertFail(now)
-    lastConvertFailAt = now
+    timers.lastConvertFailAt = now
     if equipSM.convertOnly then return end
     autoSwapFails = autoSwapFails + 1
-    if autoSwapFails >= SWAP_MAX_FAILS then
+    if autoSwapFails >= CFG.SWAP_MAX_FAILS then
         printf("\ar[PS]\ax Sealed convert failed %d times - pausing automatic attempts. Use /ps swap to retry.",
                autoSwapFails)
     end
@@ -498,16 +506,16 @@ local function clickBagSlot(bag, slot)
 end
 
 -- Can this item be given away? It must not be NO TRADE. A single item is picked up with
--- /ctrlkey /itemnotify; a stack larger than 1 is only offered when STACK_TRADE_ENABLED, and then
+-- /ctrlkey /itemnotify; a stack larger than 1 is only offered when CFG.STACK_TRADE_ENABLED, and then
 -- exactly ONE item is split off through QuantityWnd (stackPickStep) and verified (Cursor.Stack == 1)
 -- before it may be placed in the trade window.
 local function tradeable(it)
     if it.NoDrop() == true then return false end   -- Item.NoDrop = "No Trade?" (definitions _item.lua)
-    return STACK_TRADE_ENABLED or (it.Stack() or 1) <= 1
+    return CFG.STACK_TRADE_ENABLED or (it.Stack() or 1) <= 1
 end
 
 -- First bag position holding a usable (non-spent) copy of `name`: returns bag, slot or nil.
--- forTrade: also skip NO TRADE items (and stacks when STACK_TRADE_ENABLED is off), see tradeable.
+-- forTrade: also skip NO TRADE items (and stacks when CFG.STACK_TRADE_ENABLED is off), see tradeable.
 local function findInBags(name, forTrade)
     local function usable(it)
         if not psSealed(name) and isItemSpent(it) then return false end
@@ -556,7 +564,7 @@ end
 local function isKnownPeer(name)
     if not validName(name) or name == myName then return false end
     local p = peers[name]
-    return p ~= nil and (mq.gettime() - (p.ts or 0)) <= PEER_TIMEOUT_MS
+    return p ~= nil and (mq.gettime() - (p.ts or 0)) <= CFG.PEER_TIMEOUT_MS
 end
 
 -- Same test the UI uses to decide whether a toon needs a PS from someone else.
@@ -993,8 +1001,8 @@ local function trySwapPSInner(force, strict)
     if not best then
         -- Throttled: this runs every scan while nothing is available.
         local nowMs = mq.gettime()
-        if force or lastNoPSWarnAt == 0 or nowMs - lastNoPSWarnAt >= NOPS_WARN_GAP_MS then
-            lastNoPSWarnAt = nowMs
+        if force or timers.lastNoPSWarnAt == 0 or nowMs - timers.lastNoPSWarnAt >= CFG.NOPS_WARN_GAP_MS then
+            timers.lastNoPSWarnAt = nowMs
             printf("\ay[PS]\ax \arAuto-equip: no usable non-sealed PS found in bags.%s\ax", levelNote())
         end
         return false
@@ -1243,7 +1251,7 @@ mailbox = actors.register('ps_tracker', function(message)
             printf("\ay[PS]\ax Trade request ignored: a peer may only request a trade for itself.")
             return
         end
-        if opBusy() or now - lastDoTradeAt < DO_TRADE_GAP_MS then
+        if opBusy() or now - timers.lastDoTradeAt < CFG.DO_TRADE_GAP_MS then
             printf("\ay[PS]\ax Trade request ignored (busy or too soon after the last one).")
             return
         end
@@ -1270,7 +1278,7 @@ mailbox = actors.register('ps_tracker', function(message)
             return
         end
         if startTradeSM(d.dest, d.item) then
-            lastDoTradeAt = now   -- only a started run blocks the next request
+            timers.lastDoTradeAt = now   -- only a started run blocks the next request
             printf("\ay[PS]\ax Trade request: give \at%s\ax to \at%s", d.item, d.dest)
         end
         return
@@ -1290,7 +1298,7 @@ mailbox = actors.register('ps_tracker', function(message)
                                         needFresh = (tw and tw.Open()) and true or false }
             printf("\ay[PS]\ax Expecting \at%s\ax from \at%s", d.item, d.from)
             -- Tell the giver the announcement is registered, so it may open the window now.
-            -- (Old versions never ack: their giver run is cancelled after TRADE_ACK_MS.)
+            -- (Old versions never ack: their giver run is cancelled after CFG.TRADE_ACK_MS.)
             if id then
                 mailbox:send(
                     { character=d.from, script='ps_tracker', mailbox='ps_tracker' },
@@ -1356,8 +1364,8 @@ mailbox = actors.register('ps_tracker', function(message)
             return
         end
         local now = mq.gettime()
-        if lastDoSwapAt ~= 0 and now - lastDoSwapAt < DO_SWAP_GAP_MS then return end
-        lastDoSwapAt = now
+        if timers.lastDoSwapAt ~= 0 and now - timers.lastDoSwapAt < CFG.DO_SWAP_GAP_MS then return end
+        timers.lastDoSwapAt = now
         pendingForceSwap = true
         printf("\ay[PS]\ax Swap request received for \at%s\ax - searching for %s PS on next tick",
                myName, myRole)
@@ -1397,7 +1405,7 @@ end
 -- Picks the highest-tier fresh item; within the same tier, an unsealed
 -- copy beats a sealed one so we don't crack a sealed item unnecessarily.
 -- Items that are NO TRADE are never offered; a stack is offered (one item is split off, see
--- stackPickStep) while STACK_TRADE_ENABLED.
+-- stackPickStep) while CFG.STACK_TRADE_ENABLED.
 -- Only sources THIS toon can actually initiate are considered: its own bags (when it is not
 -- the recipient), or a peer's bags when this toon is the recipient (the Trade button only
 -- appears in those two cases).
@@ -1418,7 +1426,7 @@ local function findTradeSource(forRole, recipient)
     end
     local function giveable(item)
         return not item.spent and not item.noTrade
-               and (STACK_TRADE_ENABLED or (item.stack or 1) <= 1)
+               and (CFG.STACK_TRADE_ENABLED or (item.stack or 1) <= 1)
                and roleMatches(item.role, forRole)
                and levelOk(item, recipientLevel)
     end
@@ -1435,7 +1443,7 @@ local function findTradeSource(forRole, recipient)
     -- Check peers (only when we are the one asking)
     if recipient == myName then
         for _, peer in pairs(peers) do
-            if peer.name ~= myName and (now - (peer.ts or 0)) <= PEER_TIMEOUT_MS then
+            if peer.name ~= myName and (now - (peer.ts or 0)) <= CFG.PEER_TIMEOUT_MS then
                 for _, item in ipairs(peer.bags or {}) do
                     if giveable(item) and isBetter(item, best) then
                         best = { peer = peer.name, item = item, sealed = item.sealed }
@@ -1452,8 +1460,8 @@ end
 -- log one throttled hint telling the user to click Trade in the overlay.
 local function hintPeerSource(src, force)
     local now = mq.gettime()
-    if not force and lastPeerHintAt ~= 0 and now - lastPeerHintAt < NOPS_WARN_GAP_MS then return end
-    lastPeerHintAt = now
+    if not force and timers.lastPeerHintAt ~= 0 and now - timers.lastPeerHintAt < CFG.NOPS_WARN_GAP_MS then return end
+    timers.lastPeerHintAt = now
     printf("\ay[PS]\ax \at%s\ax holds a usable \at%s\ax - click Trade next to your name in the overlay to request it.",
            src.peer, src.item.name)
 end
@@ -1542,14 +1550,14 @@ end
 -- Peer-table key of the toon that is running ps_tracker right now and is the DanNet target
 -- `t` (case-insensitive character name AND server, where the server comes from the actor layer's
 -- sender address, not from the payload), or nil. "Running" = a status broadcast within
--- PEER_TIMEOUT_MS. A target whose DanNet name carries no server, or whose server differs from
+-- CFG.PEER_TIMEOUT_MS. A target whose DanNet name carries no server, or whose server differs from
 -- the peer's verified server, never matches.
 local function runningPeerName(t)
     if not t.server then return nil end
     local s = t.short:lower()
     local now = mq.gettime()
     for n, p in pairs(peers) do
-        if n ~= myName and n:lower() == s and (now - (p.ts or 0)) <= PEER_TIMEOUT_MS
+        if n ~= myName and n:lower() == s and (now - (p.ts or 0)) <= CFG.PEER_TIMEOUT_MS
            and p.server and sameServer(t.server, p.server) then
             return n
         end
@@ -1569,14 +1577,14 @@ end
 --     whose short name is shared by two DanNet targets, is skipped with a message;
 --   * stopped = a 'bye' arrived after the stop was sent and no status followed it (new versions,
 --     immediate; the preferred rule). Only a LEGACY peer (never sent any 'bye', and heard within
---     RESTART_SILENT_MS at click time: an old version that never says goodbye)
+--     CFG.RESTART_SILENT_MS at click time: an old version that never says goodbye)
 --     may instead be confirmed by silence, and then only when the silence window starts after the
---     stop was sent (a status after it restarts the window) and lasts RESTART_SILENT_MS = 3
+--     stop was sent (a status after it restarts the window) and lasts CFG.RESTART_SILENT_MS = 3
 --     broadcast intervals. A peer that has ever sent a 'bye' must send a new one, otherwise it is
 --     skipped with a message asking the user to stop/start it by hand;
 --   * right before "/lua run" the peer must still be silent (it may have been restarted by hand);
 --   * which rule confirmed the stop is logged once per peer;
---   * a peer not confirmed stopped within RESTART_WAIT_MS is skipped with a message, so a second
+--   * a peer not confirmed stopped within CFG.RESTART_WAIT_MS is skipped with a message, so a second
 --     instance is never started on top of a running one.
 -- Residual risk: a peer whose whole client is frozen is silent but may still be running; its
 -- queued "/lua run" would then be refused by MQ because that script name is already running
@@ -1585,7 +1593,7 @@ local function peerStopped(t, now)
     local heard = lastHeard[t.name] or 0
     local bye   = lastBye[t.name] or 0
     if bye >= t.sentAt and bye >= heard then return 'bye' end
-    if t.legacy and now - math.max(heard, t.sentAt) >= RESTART_SILENT_MS then return 'silence' end
+    if t.legacy and now - math.max(heard, t.sentAt) >= CFG.RESTART_SILENT_MS then return 'silence' end
     return nil
 end
 
@@ -1612,7 +1620,7 @@ local function startRestart()
                 t.name   = name
                 t.sentAt = now
                 -- legacy = an old version: never said goodbye, but was heard very recently
-                t.legacy = lastBye[name] == nil and (now - (lastHeard[name] or 0)) <= RESTART_SILENT_MS
+                t.legacy = lastBye[name] == nil and (now - (lastHeard[name] or 0)) <= CFG.RESTART_SILENT_MS
                 table.insert(targets, t)
             else
                 printf('\ay[PS]\ax %s is not reporting ps_tracker - not restarted (use Start All for a toon that is not running it).', t.short)
@@ -1641,7 +1649,7 @@ local function restartStep(now)
                         printf('\ay[PS]\ax %s confirmed stopped (goodbye message received).', t.short)
                     else
                         printf('\ay[PS]\ax %s confirmed stopped by silence (old version without goodbye; no status for %ds after the stop).',
-                               t.short, math.floor(RESTART_SILENT_MS / 1000))
+                               t.short, math.floor(CFG.RESTART_SILENT_MS / 1000))
                     end
                 end
             end
@@ -1651,14 +1659,14 @@ local function restartStep(now)
                     local heard = lastHeard[t.name] or 0
                     if heard > t.stoppedAt then
                         printf('\ar[PS]\ax %s is reporting again - not restarted.', t.short)
-                    elseif t.rule == 'silence' and now - math.max(heard, t.sentAt) < RESTART_SILENT_MS then
+                    elseif t.rule == 'silence' and now - math.max(heard, t.sentAt) < CFG.RESTART_SILENT_MS then
                         printf('\ar[PS]\ax %s is no longer silent - not restarted.', t.short)
                     else
                         mq.cmdf("/dex %s /lua run ps_tracker", t.full)
                     end
                     t.done = true
                 end
-            elseif now - r.at >= RESTART_WAIT_MS then
+            elseif now - r.at >= CFG.RESTART_WAIT_MS then
                 if t.legacy then
                     printf('\ar[PS]\ax %s did not stop (still reporting) - not restarted.', t.short)
                 else
@@ -1682,8 +1690,8 @@ end
 local function noteEquipFail(now, msg)
     printf("\ar[PS]\ax %s", msg)
     autoSwapFails  = autoSwapFails + 1
-    lastAutoSwapAt = now
-    if autoSwapFails == SWAP_MAX_FAILS then
+    timers.lastAutoSwapAt = now
+    if autoSwapFails == CFG.SWAP_MAX_FAILS then
         printf("\ar[PS]\ax Auto-equip failed %d times - pausing automatic attempts. Use /ps swap to retry.",
                autoSwapFails)
     end
@@ -1784,18 +1792,18 @@ local function autoAcceptStep()
 
     -- ---- Auto-accept ----------------------------------------
     -- Window-open edge (whoever opened the window): first tick on which it is seen open
-    if tradeOpen and tradeWndOpenAt == 0 then tradeWndOpenAt = now end
+    if tradeOpen and inTrade.tradeWndOpenAt == 0 then inTrade.tradeWndOpenAt = now end
     -- Expire a stale expectation
     for giver, e in pairs(pendingIncoming) do
-        if now - e.at > PENDING_TRADE_TTL_MS then pendingIncoming[giver] = nil end
+        if now - e.at > CFG.PENDING_TRADE_TTL_MS then pendingIncoming[giver] = nil end
     end
 
     if not tradeOpen then
         -- The window we accepted is gone: schedule the post-trade equip scan (only now, not at
         -- click time). If the giver cancelled instead, the scan simply finds no upgrade.
-        if tradeAccepted then
-            postTradeEquipAt = now + 2000
-            postTradeRetries = 0
+        if inTrade.tradeAccepted then
+            inTrade.postTradeEquipAt = now + 2000
+            inTrade.postTradeRetries = 0
         end
         -- Window closed: clear all per-trade flags (including the rejection latch). An
         -- announcement that arrived while a window was open (needFresh) is KEPT, with its TTL, and
@@ -1804,67 +1812,67 @@ local function autoAcceptStep()
         for giver, e in pairs(pendingIncoming) do
             if e.needFresh then
                 e.needFresh = false
-            elseif tradeWasOpen and giver == tradeWndPartner then
+            elseif inTrade.tradeWasOpen and giver == inTrade.tradeWndPartner then
                 pendingIncoming[giver] = nil
             end
         end
-        tradeWndPartner     = ''
-        tradeAcceptedPartner = ''
-        tradeWndOpenAt      = 0
-        tradeWasOpen        = false
-        tradeRejectLogged   = false
-        tradeRecvAt         = 0
-        tradeAccepted       = false
-        tradeAcceptedAt     = 0
-    elseif not tradeSM.active and not tradeAccepted then
+        inTrade.tradeWndPartner     = ''
+        inTrade.tradeAcceptedPartner = ''
+        inTrade.tradeWndOpenAt      = 0
+        inTrade.tradeWasOpen        = false
+        inTrade.tradeRejectLogged   = false
+        inTrade.tradeRecvAt         = 0
+        inTrade.tradeAccepted       = false
+        inTrade.tradeAcceptedAt     = 0
+    elseif not tradeSM.active and not inTrade.tradeAccepted then
         -- TradeWnd is open but WE did not initiate it. Only accept when the other
         -- party is a known peer AND that peer announced this trade (expect_trade).
-        tradeWasOpen = true
+        inTrade.tradeWasOpen = true
         local hisName = tradePartnerName(tradeWnd)
         -- An announcement authorizes only a window that opened AFTER it was received
         -- (needFresh covers a window that was already open at receipt; the timestamps cover a
         -- window whose open edge was seen before the announcement). A window rejected once stays
-        -- rejected (latched in tradeRejectLogged) until it closes, so a later announcement can
+        -- rejected (latched in inTrade.tradeRejectLogged) until it closes, so a later announcement can
         -- never retroactively authorize it.
         -- The announcement is the one stored for THIS partner; other givers' entries are untouched.
-        if hisName ~= '' then tradeWndPartner = hisName end
+        if hisName ~= '' then inTrade.tradeWndPartner = hisName end
         local pit = hisName ~= '' and pendingIncoming[hisName] or nil
-        local trusted = hisName ~= '' and not tradeRejectLogged and isKnownPeer(hisName)
+        local trusted = hisName ~= '' and not inTrade.tradeRejectLogged and isKnownPeer(hisName)
                         and pit ~= nil and pit.from == hisName
-                        and not pit.needFresh and tradeWndOpenAt >= pit.at
+                        and not pit.needFresh and inTrade.tradeWndOpenAt >= pit.at
         if not trusted then
-            tradeRecvAt = 0
+            inTrade.tradeRecvAt = 0
             -- An empty partner name may just mean the window is still filling in: retry, do not latch.
-            if hisName ~= '' and not tradeRejectLogged then
-                tradeRejectLogged = true
+            if hisName ~= '' and not inTrade.tradeRejectLogged then
+                inTrade.tradeRejectLogged = true
                 printf('\ay[PS]\ax Ignoring trade window from "%s" (not an expected peer trade)', hisName)
             end
-        elseif tradeRecvAt == 0 then
-            tradeRecvAt = now          -- start the 1-second delay timer
-        elseif now - tradeRecvAt >= 1000 then
+        elseif inTrade.tradeRecvAt == 0 then
+            inTrade.tradeRecvAt = now          -- start the 1-second delay timer
+        elseif now - inTrade.tradeRecvAt >= 1000 then
             local tradeBtn = tradeWnd.Child('TRDW_Trade_Button')
             if tradeBtn and tradeBtn() then
                 printf("\ay[PS]\ax Auto-accepting incoming trade")
                 tradeBtn.LeftMouseUp()
                 -- Only a click that really happened counts as accepted; the announcement is
                 -- single-use, and the post-trade equip is scheduled when the window closes.
-                tradeAccepted        = true
-                tradeAcceptedAt      = now
-                tradeAcceptedPartner = hisName
+                inTrade.tradeAccepted        = true
+                inTrade.tradeAcceptedAt      = now
+                inTrade.tradeAcceptedPartner = hisName
                 pendingIncoming[hisName] = nil   -- single use: only this giver's entry is consumed
-                tradeRecvAt          = 0
+                inTrade.tradeRecvAt          = 0
             else
                 logThrottled('trade_btn', 10000, "\ar[PS]\ax Incoming trade: TRDW_Trade_Button not found - cannot accept.")
             end
         end
-    elseif not tradeSM.active and tradeAccepted and tradeAcceptedAt > 0
-           and now - tradeAcceptedAt > TRADE_STUCK_MS then
+    elseif not tradeSM.active and inTrade.tradeAccepted and inTrade.tradeAcceptedAt > 0
+           and now - inTrade.tradeAcceptedAt > CFG.TRADE_STUCK_MS then
         -- We accepted but the window never closed (the giver never confirmed): cancel it.
         logThrottled('trade_stuck', 30000, "\ay[PS]\ax Accepted trade did not complete within %ds - cancelling the trade window.",
-                     math.floor(TRADE_STUCK_MS / 1000))
+                     math.floor(CFG.TRADE_STUCK_MS / 1000))
         cancelTradeWnd()
         -- re-check shortly: a second attempt falls back to DoClose if the window is still open
-        tradeAcceptedAt = now - TRADE_STUCK_MS + 1500
+        inTrade.tradeAcceptedAt = now - CFG.TRADE_STUCK_MS + 1500
     end
 
     -- ---- Auto-equip phases 0-4 (pcall-wrapped so a crash inside logs an
@@ -1873,20 +1881,20 @@ local function autoAcceptStep()
 
     -- Bounded reschedule of the post-trade equip (cursor busy, slot changed, ...)
     local function reschedulePostTrade(reason)
-        postTradeRetries = postTradeRetries + 1
-        if postTradeRetries <= POST_TRADE_RETRIES then
-            postTradeEquipAt = now + 2000
+        inTrade.postTradeRetries = inTrade.postTradeRetries + 1
+        if inTrade.postTradeRetries <= CFG.POST_TRADE_RETRIES then
+            inTrade.postTradeEquipAt = now + 2000
             printf("\ay[PS]\ax Auto-equip: %s - will check again shortly (%d/%d).",
-                   reason, postTradeRetries, POST_TRADE_RETRIES)
+                   reason, inTrade.postTradeRetries, CFG.POST_TRADE_RETRIES)
         else
-            postTradeEquipAt = 0
+            inTrade.postTradeEquipAt = 0
             printf("\ay[PS]\ax Auto-equip: %s - giving up on the post-trade equip.", reason)
         end
     end
 
     -- ---- Auto-equip phase 0: scan + send pickup command -----
     -- (waits, keeping the schedule, while a trade/merchant/bank/loot window is still open)
-    if equipSM.phase == 0 and postTradeEquipAt > 0 and now >= postTradeEquipAt
+    if equipSM.phase == 0 and inTrade.postTradeEquipAt > 0 and now >= inTrade.postTradeEquipAt
        and not tradeSM.active and not swapping and not uiBusy() then
 
         -- Refresh caches so we see the newly received item
@@ -1924,8 +1932,8 @@ local function autoAcceptStep()
                 printf("\ay[PS]\ax Auto-equip: converting sealed \ag%s\ax (T%d) in pack%d slot%d",
                        best.name, best.tier, best.bag, best.slot)
                 if startConvert(best) then
-                    postTradeEquipAt = 0
-                    postTradeRetries = 0
+                    inTrade.postTradeEquipAt = 0
+                    inTrade.postTradeRetries = 0
                 else
                     reschedulePostTrade("convert could not start")
                 end
@@ -1935,8 +1943,8 @@ local function autoAcceptStep()
                     reschedulePostTrade(('"%s" is no longer at pack%d slot %d'):format(best.name, best.bag, best.slot))
                     return
                 end
-                postTradeEquipAt = 0
-                postTradeRetries = 0
+                inTrade.postTradeEquipAt = 0
+                inTrade.postTradeRetries = 0
                 printf("\ay[PS]\ax Auto-equip: picking up \ag%s\ax (T%d) from pack%d slot%d",
                        best.name, best.tier, best.bag, best.slot)
                 -- Pick the new PS up from the bag slot onto the cursor
@@ -1947,8 +1955,8 @@ local function autoAcceptStep()
                 equipSM.nextAt = now + 400  -- wait for pickup animation
             end
         else
-            postTradeEquipAt = 0
-            postTradeRetries = 0
+            inTrade.postTradeEquipAt = 0
+            inTrade.postTradeRetries = 0
             printf("\ay[PS]\ax Auto-equip: no upgrade found in bags (curTier=%d, role=%s)",
                    curTier, myRole)
         end
@@ -2060,7 +2068,7 @@ local function autoAcceptStep()
                 if verified then
                     printf('\ay[PS]\ax Convert finished - \ag%s\ax stays in your bags (not equipped by this command).', verified)
                     -- the next automatic scan could equip it right away: pause that briefly
-                    autoEquipPausedUntil = now + 2 * SCAN_MS
+                    timers.autoEquipPausedUntil = now + 2 * CFG.SCAN_MS
                 else
                     printf("\ar[PS]\ax Convert did not produce an unsealed item - nothing was converted.")
                     noteConvertFail(now)
@@ -2262,7 +2270,7 @@ local function autoAcceptStep()
             pcall(safeAutoInventory, 'crash recovery', equipSM.priorPS)
         end
         resetEquipSM()
-        postTradeEquipAt = 0
+        inTrade.postTradeEquipAt = 0
     end
 end
 
@@ -2388,7 +2396,7 @@ local function renderUI()
         local now = mq.gettime()
         for _, entry in ipairs(list) do
             if not entry or not entry.name then goto continue end
-            local stale = (now - (entry.ts or now)) > PEER_TIMEOUT_MS
+            local stale = (now - (entry.ts or now)) > CFG.PEER_TIMEOUT_MS
             imgui.TableNextRow()
 
             imgui.TableSetColumnIndex(0)
@@ -2535,7 +2543,7 @@ local function renderUI()
     end
 
     imgui.Separator()
-    local scanAge = math.max(0, math.floor((mq.gettime() - lastScan) / 1000))
+    local scanAge = math.max(0, math.floor((mq.gettime() - timers.lastScan) / 1000))
     local nPeers  = 0; for _ in pairs(peers) do nPeers = nPeers + 1 end
     imgui.TextDisabled(("Scan: %ds ago  |  Toons: %d"):format(scanAge, nPeers))
 
@@ -2556,9 +2564,9 @@ mq.bind('/ps', function(arg)
         -- The work (which uses mq.delay) is done by the main loop, never inside this bind.
         -- A manual request lifts the automatic-retry pause and the convert retry gap.
         autoSwapFails        = 0
-        lastAutoSwapAt       = 0
-        lastConvertFailAt    = 0
-        autoEquipPausedUntil = 0
+        timers.lastAutoSwapAt       = 0
+        timers.lastConvertFailAt    = 0
+        timers.autoEquipPausedUntil = 0
         pendingManualSwap    = true
         printf("\ay[PS]\ax Swap requested - running on the next tick.")
     elseif arg == 'scan' then
@@ -2605,15 +2613,14 @@ local function tradeWndInfo()
 end
 
 -- The TradeWnd partner label fills in a moment after the window opens. True while a blank name
--- should still be re-polled (up to BLANK_NAME_MS); a non-blank name resets the timer.
-local BLANK_NAME_MS = 2000
+-- should still be re-polled (up to CFG.BLANK_NAME_MS); a non-blank name resets the timer.
 local function blankNameWaiting(name, now)
     if name ~= '' then
         tradeSM.blankSince = 0
         return false
     end
     if tradeSM.blankSince == 0 then tradeSM.blankSince = now end
-    return now - tradeSM.blankSince < BLANK_NAME_MS
+    return now - tradeSM.blankSince < CFG.BLANK_NAME_MS
 end
 
 -- Stop only the movement THIS run started (never the user's own /nav or /moveto).
@@ -2660,7 +2667,7 @@ end
 -- the item we picked up), cancel a TradeWnd this run opened (and only while it is still with the
 -- destination), stop our own movement, and tell the recipient the announced trade is off.
 -- This does not finish at once: it enters the bounded 'cancel' phase, in which
--- tradeStep keeps watching (up to TRADE_CANCEL_MS) for the item coming back from the closed
+-- tradeStep keeps watching (up to CFG.TRADE_CANCEL_MS) for the item coming back from the closed
 -- window onto the cursor and puts it away (see the 'cancel' branch). The run stays active (so
 -- nothing else starts) until that phase ends.
 local function abortTrade(reason)
@@ -2697,7 +2704,7 @@ local function abortTrade(reason)
         tradeSM.announced = false
     end
     tradeSM.phase       = 'cancel'
-    tradeSM.cancelUntil = now + TRADE_CANCEL_MS
+    tradeSM.cancelUntil = now + CFG.TRADE_CANCEL_MS
     tradeSM.cancelMinAt = now + (closed and 1200 or 300)   -- time for returned items to show up
     tradeSM.cancelStows = 0
     tradeSM.nextTick    = now + 200
@@ -2757,7 +2764,7 @@ local function stackPickStep(now, held)
             mq.cmd('/notify QuantityWnd QTYW_Slider newvalue 1')
             tradeSM.stackStage = 2
             tradeSM.stackTries = 1
-            tradeSM.stackUntil = now + STACK_WND_MS
+            tradeSM.stackUntil = now + CFG.STACK_WND_MS
             tradeSM.nextTick   = now + 250
         elseif now >= tradeSM.stackUntil then
             abortTrade('stack pick aborted: the quantity window did not open')
@@ -2776,7 +2783,7 @@ local function stackPickStep(now, held)
             if txt == '1' then
                 mq.cmd('/nomodkey /notify QuantityWnd QTYW_Accept_Button leftmouseup')
                 tradeSM.stackStage = 3
-                tradeSM.stackUntil = now + STACK_PICK_MS
+                tradeSM.stackUntil = now + CFG.STACK_PICK_MS
                 tradeSM.nextTick   = now + 300
             elseif now >= tradeSM.stackUntil then
                 if tradeSM.stackTries >= 3 then
@@ -2788,7 +2795,7 @@ local function stackPickStep(now, held)
                     else
                         mq.cmd('/notify QuantityWnd QTYW_Slider newvalue 1')
                     end
-                    tradeSM.stackUntil = now + STACK_WND_MS
+                    tradeSM.stackUntil = now + CFG.STACK_WND_MS
                     tradeSM.nextTick   = now + 250
                 end
             else
@@ -2825,7 +2832,7 @@ local function tradeStep()
 
     if tradeSM.phase == 'nav' then
         -- Abort when navigation takes too long or needs too many attempts.
-        if now - tradeSM.navStartAt > NAV_TIMEOUT_MS or tradeSM.navTries >= NAV_MAX_TRIES then
+        if now - tradeSM.navStartAt > CFG.NAV_TIMEOUT_MS or tradeSM.navTries >= CFG.NAV_MAX_TRIES then
             abortTrade(("could not reach %s (tries=%d, %ds)"):format(
                 tradeSM.destName, tradeSM.navTries, math.floor((now - tradeSM.navStartAt) / 1000)))
             return
@@ -2875,7 +2882,7 @@ local function tradeStep()
                 -- "/moveto off" is sent on arrival, abort and script stop (stopOwnMove).
                 local moving = mq.TLO.MoveTo.Moving() == true
                 if not tradeSM.movetoStarted
-                   or (now - tradeSM.movetoAt >= MOVETO_GAP_MS and not moving) then
+                   or (now - tradeSM.movetoAt >= CFG.MOVETO_GAP_MS and not moving) then
                     printf("\ay[PS]\ax [trade:nav] MQ2Nav absent, /moveto id %d (dist=%.1f)", sid, dist)
                     mq.cmdf("/moveto id %d", sid)
                     tradeSM.movetoStarted = true
@@ -2901,7 +2908,7 @@ local function tradeStep()
                 tradeSM.announced = true
             end
             tradeSM.acked    = false
-            tradeSM.ackUntil = now + TRADE_ACK_MS
+            tradeSM.ackUntil = now + CFG.TRADE_ACK_MS
             tradeSM.phase    = 'ack'
             tradeSM.nextTick = now + 200
         end
@@ -2972,7 +2979,7 @@ local function tradeStep()
         end
 
         if tradeSM.placed then
-            if now - tradeSM.clickedAt < PLACE_WAIT_MS then
+            if now - tradeSM.clickedAt < CFG.PLACE_WAIT_MS then
                 tradeSM.nextTick = now + 300   -- give the window time to open; do not pick again
                 return
             end
@@ -3030,7 +3037,7 @@ local function tradeStep()
             if stackN > 1 then
                 -- Stack: split exactly one off through QuantityWnd (see stackPickStep).
                 local qw = mq.TLO.Window('QuantityWnd')
-                if not STACK_TRADE_ENABLED then
+                if not CFG.STACK_TRADE_ENABLED then
                     abortTrade("the item is a stack and stack trading is disabled")
                     return
                 end
@@ -3044,7 +3051,7 @@ local function tradeStep()
                 tradeSM.stackStage  = 1
                 tradeSM.stackN      = stackN
                 tradeSM.stackTries  = 0
-                tradeSM.stackUntil  = now + STACK_WND_MS
+                tradeSM.stackUntil  = now + CFG.STACK_WND_MS
                 printf('\ay[PS]\ax stack pick: taking 1 of %d "%s" (pack%d slot %d)',
                     stackN, tradeSM.itemName, bag, slot)
                 -- Ctrl-click is the split/single pickup on this client (seen earlier with /ctrl; a
@@ -3146,7 +3153,7 @@ local function tradeStep()
         tradeBtn.LeftMouseUp()
         printf("\ag[PS]\ax Trade sent to %s - waiting for accept.", tradeSM.destName)
         tradeSM.phase     = 'wait'
-        tradeSM.waitUntil = now + TRADE_WAIT_MS
+        tradeSM.waitUntil = now + CFG.TRADE_WAIT_MS
         tradeSM.nextTick  = now + 500
 
     elseif tradeSM.phase == 'wait' then
@@ -3160,7 +3167,7 @@ local function tradeStep()
             printf("\ay[PS]\ax [trade:wait] trade window closed - verifying the trade completed.")
             tradeSM.ownsWnd   = false
             tradeSM.phase     = 'verify'
-            tradeSM.waitUntil = now + VERIFY_WAIT_MS
+            tradeSM.waitUntil = now + CFG.VERIFY_WAIT_MS
             tradeSM.nextTick  = now + 300
         elseif hisName == '' then
             -- Blank partner label: never end the run with our item still in an open window. Keep
@@ -3184,7 +3191,7 @@ local function tradeStep()
         end
 
     elseif tradeSM.phase == 'verify' then
-        -- Positive evidence is required, over the WHOLE VERIFY_WAIT_MS window: TradeWnd stays
+        -- Positive evidence is required, over the WHOLE CFG.VERIFY_WAIT_MS window: TradeWnd stays
         -- closed, the cursor stays empty, and the bags keep fewer copies than when the run started.
         -- A cancelled trade returns the item, possibly late (cursor momentarily empty, bag count
         -- still lower): so success is only declared when the window has run out with all of this
@@ -3228,7 +3235,7 @@ local function tradeStep()
     elseif tradeSM.phase == 'cancel' then
         -- Bounded return-and-stow phase after an abort (also used at shutdown): the window was
         -- closed (only if it is ours and still with the destination); items returned by closing it
-        -- may land on the cursor a moment later. Poll up to TRADE_CANCEL_MS; the cursor item is
+        -- may land on the cursor a moment later. Poll up to CFG.TRADE_CANCEL_MS; the cursor item is
         -- put away only when this run picked it up (ownItemOnCursor) and the name matches.
         local open, hisName, tw = tradeWndInfo()
         local ourWndOpen = open and tradeSM.ownsWnd
@@ -3434,32 +3441,32 @@ while running do
         now = mq.gettime()
     end
 
-    if now - lastScan >= SCAN_MS then
+    if now - timers.lastScan >= CFG.SCAN_MS then
         refreshSelf(now)
 
         -- Forget peers that have been silent for a long time (they stay visible, marked
         -- stale, until then)
         for n, p in pairs(peers) do
-            if n ~= myName and now - (p.ts or 0) > PEER_PRUNE_MS then peers[n] = nil end
+            if n ~= myName and now - (p.ts or 0) > CFG.PEER_PRUNE_MS then peers[n] = nil end
         end
 
-        if (not equippedCache or equippedCache.spent) and now >= autoEquipPausedUntil then
+        if (not equippedCache or equippedCache.spent) and now >= timers.autoEquipPausedUntil then
             -- Automatic attempts are bounded: a gap after any failure, and a pause after
-            -- SWAP_MAX_FAILS failures (a manual /ps swap lifts the pause).
-            if autoSwapFails < SWAP_MAX_FAILS
-               and (lastAutoSwapAt == 0 or now - lastAutoSwapAt >= SWAP_RETRY_MS) then
+            -- CFG.SWAP_MAX_FAILS failures (a manual /ps swap lifts the pause).
+            if autoSwapFails < CFG.SWAP_MAX_FAILS
+               and (timers.lastAutoSwapAt == 0 or now - timers.lastAutoSwapAt >= CFG.SWAP_RETRY_MS) then
                 local swapped, why = trySwapPS()
                 if swapped then
                     refreshSelf(now)
                     autoSwapFails = 0
                 elseif why == 'busy' then
-                    lastAutoSwapAt = now
+                    timers.lastAutoSwapAt = now
                 elseif why == 'fresh' then
                     refreshSelf(now)   -- the slot was already fine: the cache was stale
                 elseif why == 'failed' then
-                    lastAutoSwapAt = now
+                    timers.lastAutoSwapAt = now
                     autoSwapFails  = autoSwapFails + 1
-                    if autoSwapFails >= SWAP_MAX_FAILS then
+                    if autoSwapFails >= CFG.SWAP_MAX_FAILS then
                         printf("\ar[PS]\ax Auto-equip failed %d times - pausing automatic attempts. Use /ps swap to retry.",
                                autoSwapFails)
                     end
@@ -3472,7 +3479,7 @@ while running do
                         printf("\ay[PS]\ax Auto-equip: converting sealed \ag%s\ax (T%d) in own bags",
                                sealed.name, sealed.tier)
                     else
-                        lastAutoSwapAt = now   -- refused (cursor/busy/window): do not retry every scan
+                        timers.lastAutoSwapAt = now   -- refused (cursor/busy/window): do not retry every scan
                     end
                 elseif why == nil then
                     -- Nothing usable in own bags. If only a peer holds a PS, hint (throttled).
@@ -3485,12 +3492,12 @@ while running do
             autoSwapFails = 0
         end
 
-        lastScan = now
+        timers.lastScan = now
     end
 
-    if now - lastBroadcast >= BCAST_MS then
+    if now - timers.lastBroadcast >= CFG.BCAST_MS then
         broadcastStatus()
-        lastBroadcast = now
+        timers.lastBroadcast = now
     end
 
     -- Restart All: start the peers again once they have said goodbye
@@ -3531,7 +3538,7 @@ if tradeSM.active then
     -- Run the bounded return-and-stow phase to its end (main thread: mq.delay is allowed here).
     -- Capped by wall time as well, so shutdown can never hang.
     local shutdownStart = mq.gettime()
-    while tradeSM.active and mq.gettime() - shutdownStart < TRADE_CANCEL_MS + 1500 do
+    while tradeSM.active and mq.gettime() - shutdownStart < CFG.TRADE_CANCEL_MS + 1500 do
         pcall(tradeStep)
         mq.delay('100ms')
     end
@@ -3540,9 +3547,9 @@ end
 -- An incoming trade we auto-accepted but that the giver never confirmed: cancel it, but only when
 -- the open window is still with the same partner we accepted. Any other (ignored or unrelated)
 -- window is left alone.
-if tradeAccepted and tradeAcceptedPartner ~= '' then
+if inTrade.tradeAccepted and inTrade.tradeAcceptedPartner ~= '' then
     local open, his = tradeWndInfo()
-    if open and his == tradeAcceptedPartner then
+    if open and his == inTrade.tradeAcceptedPartner then
         printf('\ay[PS]\ax Shutdown: cancelling the accepted incoming trade with "%s".', his)
         -- main thread: bounded poll (click Cancel, then DoClose on the repeat call)
         local cancelStart = mq.gettime()
