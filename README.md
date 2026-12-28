@@ -26,7 +26,9 @@ Power Source tracker and auto-swap for EverQuest boxing crews.
 
 ## Install
 
-Copy the `ps_tracker` folder into your `MQ/lua/` directory so the layout is:
+The main way to install and update scripts from RedGuides is [redfetch](https://www.redguides.com/community/resources/redfetch.3177/). Click `watch` on the [Power Source tracker page](https://www.redguides.com/community/resources/power-source-tracker.3385/), then click `Easy Update` in redfetch.
+
+To install it by hand, copy the `ps_tracker` folder into your `MQ/lua/` directory so the layout is:
 
 ```
 MQ/lua/ps_tracker/init.lua
